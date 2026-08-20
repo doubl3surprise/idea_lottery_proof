@@ -1,0 +1,1 @@
+{"format":"idea-lottery-carrier-manifest/v2","interfaces":["result","task"],"requires":[],"conflicts":[],"resource_scope":{"cpu":true,"gpu":"OPTIONAL","network":false},"license_expression":"MIT"}
