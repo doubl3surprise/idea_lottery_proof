@@ -157,7 +157,11 @@ def _execute(request_path, result_path):
         "execution_completion": {
             "completed_seed_ids": request["seed_plan"]["seeds"],
             "completed_units": len(request["seed_plan"]["seeds"]),
-            "stop_reason": request["stopping_contract"]["rule"],
+            # The framework seal expects the enum token COMPLETE_FROZEN_UNITS
+            # (adaptive_execution_v515.seal_evidence), NOT the free-text stopping
+            # rule. This runner deterministically scores every frozen seed once,
+            # so it always completes the frozen unit set.
+            "stop_reason": "COMPLETE_FROZEN_UNITS",
         },
     }
     Path(result_path).write_text(
