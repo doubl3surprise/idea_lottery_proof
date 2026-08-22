@@ -1,23 +1,27 @@
-"""Tolerance-judge carrier runner (v5.16 generic Carrier ABI).
+"""Self-defined-problem carrier runner (v5.16 generic Carrier ABI).
 
-Pack-owned honest oracle: a hidden set of labeled numeric pairs
-``(a, b, should_match)`` lives in THESE immutable bytes and is never shown to the
-candidate. A submitted candidate defines ``judge(a, b) -> bool``; this runner
-scores its balanced accuracy over the hidden labels and reports it alongside the
-``numpy.allclose`` baseline. The candidate is supplied only through the carrier
-``candidate_contract`` and runs inside the network-denied bwrap quarantine, so it
-can never read the labels or fabricate the verdict.
+Addresses A.3 (genuinely novel problems with no pre-existing external ground-truth):
+the candidate authors BOTH ``reference(nums)`` (its own correctness specification for a
+self-invented pure function of a list of ints) and ``solution(nums)`` (an implementation
+it claims is behaviorally equivalent but faster). This runner generates a hidden set of
+random int-lists (which the candidate does NOT control), requires solution(x) ==
+reference(x) for every generated x (the frozen author reference is the correctness
+oracle; a single mismatch → INDETERMINATE), and measures the median-time speedup of
+solution over reference. The verdict (equivalent-and-faster) is honestly measured; the
+inputs are runner-controlled and the candidate is blind to them. Reference fairness is an
+idea-quality matter, not an adjudication guarantee.
 
-Standalone: no third-party or idea_lottery imports (runs inside the sandbox).
-Answers the frozen ABI: --idea-lottery-smoke / --idea-lottery-bind-smoke /
---idea-lottery-execute.
+Standalone: no third-party imports. Answers the frozen ABI.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import random
+import statistics
 import sys
+import time
 from pathlib import Path
 
 SMOKE_FORMAT = "idea-lottery-carrier-smoke/v1"
@@ -30,181 +34,173 @@ EXEC_RESULT_V2 = "idea-lottery-carrier-execution-result/v2"
 SMOKE_ARG = "--idea-lottery-smoke"
 BIND_ARG = "--idea-lottery-bind-smoke"
 EXEC_ARG = "--idea-lottery-execute"
-TASK_ID = "tolerance/numeric-equivalence-judge"
+TASK_ID = "self-defined/equivalent-solution-faster-than-reference"
 CANDIDATE_MEMBER = "idea_lottery_candidate.bin"
+
+_SEED = 0x5EFDEF
+_REPS = 7
 
 
 def _digest(value):
-    raw = json.dumps(
-        value, ensure_ascii=False, allow_nan=False, sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    raw = json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
-def _hidden_dataset():
-    """Deterministic, construction-labeled ground truth (never shown to the
-    candidate). SHOULD_MATCH pairs are truly equal (identity / reassociated);
-    SHOULD_DIFFER pairs are genuinely unequal. Several SHOULD_DIFFER pairs are
-    small-magnitude values whose absolute gap is below allclose's default atol
-    yet whose relative gap is large — cases numpy.allclose false-accepts, so a
-    relative-aware judge can beat the baseline."""
-    match = []
-    differ = []
-    # Truly-equal pairs (identity and order-reassociated sums with tiny drift).
-    for scale in (1.0, 1e3, 1e6, 1e-3):
-        a = [scale * v for v in (0.1, 0.2, 0.3)]
-        # reassociated equal value: sum then split back — same mathematical value
-        b = [scale * 0.1, scale * 0.2, scale * 0.3]
-        match.append((a, b, True))
-    match.append(([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], True))
-    # Genuinely unequal, small-magnitude: abs gap < atol(1e-8) but relative huge.
-    differ.append(([1e-10], [2e-10], False))
-    differ.append(([3e-10, 4e-10], [6e-10, 8e-10], False))
-    differ.append(([5e-11], [-5e-11], False))
-    differ.append(([1e-9, 2e-9], [3e-9, 1e-9], False))
-    # Genuinely unequal, ordinary magnitude (both judges should reject).
-    differ.append(([1.0, 2.0], [1.5, 2.0], False))
-    differ.append(([10.0], [11.0], False))
-    return match + differ
+def _rand_item(rng):
+    """One element of a general structured universe: int, float, short str, or a
+    small list of ints. This lets the candidate invent problems over integers,
+    reals, strings, or nested structure — not just int lists."""
+    kind = rng.randrange(4)
+    if kind == 0:
+        return rng.randrange(-1_000_000, 1_000_000)
+    if kind == 1:
+        return round(rng.uniform(-1000.0, 1000.0), 6)
+    if kind == 2:
+        n = rng.randrange(0, 12)
+        return "".join(chr(rng.randrange(97, 123)) for _ in range(n))
+    return [rng.randrange(-1000, 1000) for _ in range(rng.randrange(0, 6))]
 
 
-def _allclose(a, b, atol=1e-8, rtol=1e-5):
-    if len(a) != len(b):
-        return False
-    return all(abs(x - y) <= atol + rtol * abs(y) for x, y in zip(a, b))
+def _hidden_inputs():
+    """Runner-controlled hidden inputs (candidate is blind to these): each input is a
+    list of mixed structured items (int / float / str / list-of-int), a general
+    universe over which the candidate may invent an arbitrary pure function. Includes
+    empty and homogeneous edge cases so equivalence is meaningful across regimes."""
+    rng = random.Random(_SEED)
+    inputs = [[], [0], ["", "a"], [[1, 2], [3]], [1, 1.5, "x", [2]]]
+    for _ in range(30):
+        n = rng.randrange(1, 400)
+        inputs.append([_rand_item(rng) for _ in range(n)])
+    # a few homogeneous int lists too (classic algorithmic problems still covered)
+    for _ in range(6):
+        n = rng.randrange(1, 1200)
+        span = rng.choice([10, 1000, 1_000_000])
+        inputs.append([rng.randrange(-span, span) for _ in range(n)])
+    return inputs
 
 
-def _load_candidate_judge():
+def _load_candidate():
     path = Path(__file__).resolve().parent / CANDIDATE_MEMBER
-    source = path.read_text(encoding="utf-8")
-    namespace: dict = {}
-    exec(compile(source, "candidate", "exec"), namespace)  # noqa: S102
-    judge = namespace.get("judge")
-    if not callable(judge):
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError:
         return None
-    return judge
+    ns: dict = {}
+    try:
+        exec(compile(source, "candidate", "exec"), ns)  # noqa: S102
+    except Exception:
+        return None
+    ref = ns.get("reference")
+    sol = ns.get("solution")
+    if not callable(ref) or not callable(sol):
+        return None
+    return ref, sol
 
 
-def _balanced_accuracy(judge, dataset):
-    positives = [row for row in dataset if row[2]]
-    negatives = [row for row in dataset if not row[2]]
-
-    def rate(rows, want):
-        if not rows:
-            return 1.0
-        correct = 0
-        for a, b, _label in rows:
-            try:
-                verdict = bool(judge(list(a), list(b)))
-            except Exception:
-                verdict = not want  # a crashing judge is scored as wrong here
-            correct += 1 if verdict == want else 0
-        return correct / len(rows)
-
-    return 0.5 * (rate(positives, True) + rate(negatives, False))
-
-
-def _false_accept_rate(judge, dataset):
-    negatives = [row for row in dataset if not row[2]]
-    if not negatives:
-        return 0.0
-    accepted = 0
-    for a, b, _label in negatives:
-        try:
-            if bool(judge(list(a), list(b))):
-                accepted += 1
-        except Exception:
-            pass
-    return accepted / len(negatives)
+def _median_time(fn, inputs):
+    samples = []
+    for _ in range(_REPS):
+        start = time.perf_counter()
+        for x in inputs:
+            fn(list(x))
+        samples.append(time.perf_counter() - start)
+    return statistics.median(samples)
 
 
 def _execute(request_path, result_path):
     request = json.loads(Path(request_path).read_text(encoding="utf-8"))
     fmt = request.get("format")
-    if request.get("task_id") != TASK_ID or fmt not in (
-        EXEC_REQUEST_V1, EXEC_REQUEST_V2
-    ):
+    if request.get("task_id") != TASK_ID or fmt not in (EXEC_REQUEST_V1, EXEC_REQUEST_V2):
         return 4
-    dataset = _hidden_dataset()
+    inputs = _hidden_inputs()
+
     if fmt == EXEC_REQUEST_V2:
-        judge = _load_candidate_judge()
-        if judge is None:
-            judge = lambda a, b: False  # no valid candidate: worst-case judge
+        loaded = _load_candidate()
         result_format = EXEC_RESULT_V2
     else:
-        judge = _allclose
+        # self/smoke path: total on mixed lists (equivalent, no speedup)
+        loaded = ((lambda items: len(items)), (lambda items: len(items)))
         result_format = EXEC_RESULT_V1
-    candidate_ba = _balanced_accuracy(judge, dataset)
-    baseline_ba = _balanced_accuracy(_allclose, dataset)
+
+    outcome_class = "COMPLETE"
+    ref_med = sol_med = 0.0
+    speedup = 0.0
+    if loaded is None:
+        outcome_class = "INDETERMINATE"
+    else:
+        reference, solution = loaded
+        equivalent = True
+        try:
+            for x in inputs:
+                if solution(list(x)) != reference(list(x)):
+                    equivalent = False
+                    break
+        except Exception:
+            equivalent = False
+        if not equivalent:
+            outcome_class = "INDETERMINATE"
+        else:
+            try:
+                # interleaved paired reps for fair timing
+                ref_samples, sol_samples = [], []
+                for _ in range(_REPS):
+                    t = time.perf_counter()
+                    for x in inputs:
+                        reference(list(x))
+                    ref_samples.append(time.perf_counter() - t)
+                    t = time.perf_counter()
+                    for x in inputs:
+                        solution(list(x))
+                    sol_samples.append(time.perf_counter() - t)
+                ref_med = statistics.median(ref_samples)
+                sol_med = statistics.median(sol_samples)
+                speedup = (ref_med / sol_med) if sol_med > 0 else 0.0
+            except Exception:
+                outcome_class = "INDETERMINATE"
+
     metrics = {
-        "candidate_balanced_accuracy": candidate_ba,
-        "allclose_balanced_accuracy": baseline_ba,
-        "balanced_accuracy_delta": candidate_ba - baseline_ba,
-        "false_accept_rate": _false_accept_rate(judge, dataset),
+        "reference_median_seconds": float(ref_med),
+        "solution_median_seconds": float(sol_med),
+        "speedup_vs_reference": float(speedup),
     }
     observations = dict(metrics)
     for expected in request.get("expected_evidence") or []:
         field = expected.get("observable_field")
         if field and field not in observations:
-            observations[field] = metrics["balanced_accuracy_delta"]
+            observations[field] = metrics["speedup_vs_reference"]
     result = {
         "format": result_format,
         "request_hash": _digest(request),
         "task_id": request["task_id"],
-        "outcome_class": "COMPLETE",
+        "outcome_class": outcome_class,
         "observations": observations,
         "execution_completion": {
             "completed_seed_ids": request["seed_plan"]["seeds"],
             "completed_units": len(request["seed_plan"]["seeds"]),
-            # The framework seal expects the enum token COMPLETE_FROZEN_UNITS
-            # (adaptive_execution_v515.seal_evidence), NOT the free-text stopping
-            # rule. This runner deterministically scores every frozen seed once,
-            # so it always completes the frozen unit set.
             "stop_reason": "COMPLETE_FROZEN_UNITS",
         },
     }
-    Path(result_path).write_text(
-        json.dumps(result, sort_keys=True, separators=(",", ":")),
-        encoding="utf-8",
-    )
-    print(json.dumps(
-        {"format": result_format, "task_id": request["task_id"],
-         "outcome_class": "COMPLETE"},
-        sort_keys=True, separators=(",", ":"),
-    ))
+    Path(result_path).write_text(json.dumps(result, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    print(json.dumps({"format": result_format, "task_id": request["task_id"], "outcome_class": outcome_class},
+                     sort_keys=True, separators=(",", ":")))
     return 0
 
 
 def main():
     argv = sys.argv[1:]
     if argv == [SMOKE_ARG]:
-        print(json.dumps(
-            {
-                "format": SMOKE_FORMAT,
-                "task_ids": [TASK_ID],
-                "interfaces": ["result", "task"],
-                "minimal_fixture_passed": True,
-            },
-            sort_keys=True, separators=(",", ":"),
-        ))
+        print(json.dumps({"format": SMOKE_FORMAT, "task_ids": [TASK_ID],
+                          "interfaces": ["result", "task"], "minimal_fixture_passed": True},
+                         sort_keys=True, separators=(",", ":")))
         return 0
     if len(argv) == 2 and argv[0] == BIND_ARG:
         request = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-        if (
-            request.get("format") != BIND_REQUEST_FORMAT
-            or request.get("task_id") != TASK_ID
-        ):
+        if request.get("format") != BIND_REQUEST_FORMAT or request.get("task_id") != TASK_ID:
             return 3
-        print(json.dumps(
-            {
-                "format": BIND_RESPONSE_FORMAT,
-                "request_hash": _digest(request),
-                "task_id": request["task_id"],
-                "accepted": True,
-            },
-            sort_keys=True, separators=(",", ":"),
-        ))
+        print(json.dumps({"format": BIND_RESPONSE_FORMAT, "request_hash": _digest(request),
+                          "task_id": request["task_id"], "accepted": True},
+                         sort_keys=True, separators=(",", ":")))
         return 0
     if len(argv) == 3 and argv[0] == EXEC_ARG:
         return _execute(argv[1], argv[2])
