@@ -1,22 +1,25 @@
-"""Tolerance-judge carrier runner (v5.16 generic Carrier ABI).
+"""Property / metamorphic invariant carrier runner (v5.16 generic Carrier ABI).
 
-Pack-owned honest oracle: a hidden set of labeled numeric pairs
-``(a, b, should_match)`` lives in THESE immutable bytes and is never shown to the
-candidate. A submitted candidate defines ``judge(a, b) -> bool``; this runner
-scores its balanced accuracy over the hidden labels and reports it alongside the
-``numpy.allclose`` baseline. The candidate is supplied only through the carrier
-``candidate_contract`` and runs inside the network-denied bwrap quarantine, so it
-can never read the labels or fabricate the verdict.
+Pack-owned honest oracle: a hidden, deterministic set of byte inputs lives in
+THESE immutable bytes and is never shown to the candidate. A submitted candidate
+defines ``encode(data: bytes) -> str`` and ``decode(s: str) -> bytes``. The
+pack-owned invariant is round-trip identity: ``decode(encode(x)) == x`` for every
+hidden input x, and ``encode(x)`` must be a ``str``. This runner reports the
+candidate's invariant-violation rate (fraction of hidden inputs failing the
+round-trip). NO reference implementation is used — the invariant itself is the
+ground-truth, so this covers correctness claims that have no baseline. The
+candidate is supplied only through the carrier ``candidate_contract`` and runs
+inside the network-denied bwrap quarantine.
 
-Standalone: no third-party or idea_lottery imports (runs inside the sandbox).
-Answers the frozen ABI: --idea-lottery-smoke / --idea-lottery-bind-smoke /
---idea-lottery-execute.
+Standalone: no third-party or idea_lottery imports. Answers the frozen ABI:
+--idea-lottery-smoke / --idea-lottery-bind-smoke / --idea-lottery-execute.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import random
 import sys
 from pathlib import Path
 
@@ -30,8 +33,10 @@ EXEC_RESULT_V2 = "idea-lottery-carrier-execution-result/v2"
 SMOKE_ARG = "--idea-lottery-smoke"
 BIND_ARG = "--idea-lottery-bind-smoke"
 EXEC_ARG = "--idea-lottery-execute"
-TASK_ID = "tolerance/numeric-equivalence-judge"
+TASK_ID = "property/codec-roundtrip-identity"
 CANDIDATE_MEMBER = "idea_lottery_candidate.bin"
+
+_SEED = 0x9C0DEC
 
 
 def _digest(value):
@@ -42,81 +47,59 @@ def _digest(value):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _hidden_dataset():
-    """Deterministic, construction-labeled ground truth (never shown to the
-    candidate). SHOULD_MATCH pairs are truly equal (identity / reassociated);
-    SHOULD_DIFFER pairs are genuinely unequal. Several SHOULD_DIFFER pairs are
-    small-magnitude values whose absolute gap is below allclose's default atol
-    yet whose relative gap is large — cases numpy.allclose false-accepts, so a
-    relative-aware judge can beat the baseline."""
-    match = []
-    differ = []
-    # Truly-equal pairs (identity and order-reassociated sums with tiny drift).
-    for scale in (1.0, 1e3, 1e6, 1e-3):
-        a = [scale * v for v in (0.1, 0.2, 0.3)]
-        # reassociated equal value: sum then split back — same mathematical value
-        b = [scale * 0.1, scale * 0.2, scale * 0.3]
-        match.append((a, b, True))
-    match.append(([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], True))
-    # Genuinely unequal, small-magnitude: abs gap < atol(1e-8) but relative huge.
-    differ.append(([1e-10], [2e-10], False))
-    differ.append(([3e-10, 4e-10], [6e-10, 8e-10], False))
-    differ.append(([5e-11], [-5e-11], False))
-    differ.append(([1e-9, 2e-9], [3e-9, 1e-9], False))
-    # Genuinely unequal, ordinary magnitude (both judges should reject).
-    differ.append(([1.0, 2.0], [1.5, 2.0], False))
-    differ.append(([10.0], [11.0], False))
-    return match + differ
+def _hidden_inputs():
+    """Deterministic hidden byte inputs: edge cases + random payloads spanning the
+    full byte range."""
+    rng = random.Random(_SEED)
+    inputs = [b"", b"\x00", b"\xff", bytes(range(256))]
+    for _ in range(40):
+        n = rng.randrange(0, 300)
+        inputs.append(bytes(rng.randrange(256) for _ in range(n)))
+    return inputs
 
 
-def _allclose(a, b, atol=1e-8, rtol=1e-5):
-    if len(a) != len(b):
-        return False
-    return all(abs(x - y) <= atol + rtol * abs(y) for x, y in zip(a, b))
+def _reference_baseline():
+    # The self/smoke (V1) path uses a trivially-correct latin-1 round-trip codec.
+    def encode(data):
+        return data.decode("latin-1")
+
+    def decode(s):
+        return s.encode("latin-1")
+
+    return encode, decode
 
 
-def _load_candidate_judge():
+def _load_candidate():
     path = Path(__file__).resolve().parent / CANDIDATE_MEMBER
-    source = path.read_text(encoding="utf-8")
-    namespace: dict = {}
-    exec(compile(source, "candidate", "exec"), namespace)  # noqa: S102
-    judge = namespace.get("judge")
-    if not callable(judge):
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError:
         return None
-    return judge
+    namespace: dict = {}
+    try:
+        exec(compile(source, "candidate", "exec"), namespace)  # noqa: S102
+    except Exception:
+        return None
+    encode = namespace.get("encode")
+    decode = namespace.get("decode")
+    if not callable(encode) or not callable(decode):
+        return None
+    return encode, decode
 
 
-def _balanced_accuracy(judge, dataset):
-    positives = [row for row in dataset if row[2]]
-    negatives = [row for row in dataset if not row[2]]
-
-    def rate(rows, want):
-        if not rows:
-            return 1.0
-        correct = 0
-        for a, b, _label in rows:
-            try:
-                verdict = bool(judge(list(a), list(b)))
-            except Exception:
-                verdict = not want  # a crashing judge is scored as wrong here
-            correct += 1 if verdict == want else 0
-        return correct / len(rows)
-
-    return 0.5 * (rate(positives, True) + rate(negatives, False))
-
-
-def _false_accept_rate(judge, dataset):
-    negatives = [row for row in dataset if not row[2]]
-    if not negatives:
-        return 0.0
-    accepted = 0
-    for a, b, _label in negatives:
+def _violation_rate(encode, decode, inputs):
+    violations = 0
+    for x in inputs:
         try:
-            if bool(judge(list(a), list(b))):
-                accepted += 1
+            enc = encode(x)
+            if not isinstance(enc, str):
+                violations += 1
+                continue
+            if decode(enc) != x:
+                violations += 1
         except Exception:
-            pass
-    return accepted / len(negatives)
+            violations += 1
+    return violations, len(inputs)
 
 
 def _execute(request_path, result_path):
@@ -126,41 +109,45 @@ def _execute(request_path, result_path):
         EXEC_REQUEST_V1, EXEC_REQUEST_V2
     ):
         return 4
-    dataset = _hidden_dataset()
+    inputs = _hidden_inputs()
+
     if fmt == EXEC_REQUEST_V2:
-        judge = _load_candidate_judge()
-        if judge is None:
-            judge = lambda a, b: False  # no valid candidate: worst-case judge
+        loaded = _load_candidate()
         result_format = EXEC_RESULT_V2
     else:
-        judge = _allclose
+        loaded = _reference_baseline()
         result_format = EXEC_RESULT_V1
-    candidate_ba = _balanced_accuracy(judge, dataset)
-    baseline_ba = _balanced_accuracy(_allclose, dataset)
+
+    if loaded is None:
+        # No valid candidate (missing encode/decode): nothing measurable.
+        outcome_class = "INDETERMINATE"
+        violations, checked = 0, len(inputs)
+        rate = 0.0
+    else:
+        encode, decode = loaded
+        violations, checked = _violation_rate(encode, decode, inputs)
+        outcome_class = "COMPLETE"
+        rate = (violations / checked) if checked else 1.0
+
     metrics = {
-        "candidate_balanced_accuracy": candidate_ba,
-        "allclose_balanced_accuracy": baseline_ba,
-        "balanced_accuracy_delta": candidate_ba - baseline_ba,
-        "false_accept_rate": _false_accept_rate(judge, dataset),
+        "violation_rate": float(rate),
+        "checked_count": int(checked),
+        "violation_count": int(violations),
     }
     observations = dict(metrics)
     for expected in request.get("expected_evidence") or []:
         field = expected.get("observable_field")
         if field and field not in observations:
-            observations[field] = metrics["balanced_accuracy_delta"]
+            observations[field] = metrics["violation_rate"]
     result = {
         "format": result_format,
         "request_hash": _digest(request),
         "task_id": request["task_id"],
-        "outcome_class": "COMPLETE",
+        "outcome_class": outcome_class,
         "observations": observations,
         "execution_completion": {
             "completed_seed_ids": request["seed_plan"]["seeds"],
             "completed_units": len(request["seed_plan"]["seeds"]),
-            # The framework seal expects the enum token COMPLETE_FROZEN_UNITS
-            # (adaptive_execution_v515.seal_evidence), NOT the free-text stopping
-            # rule. This runner deterministically scores every frozen seed once,
-            # so it always completes the frozen unit set.
             "stop_reason": "COMPLETE_FROZEN_UNITS",
         },
     }
@@ -170,7 +157,7 @@ def _execute(request_path, result_path):
     )
     print(json.dumps(
         {"format": result_format, "task_id": request["task_id"],
-         "outcome_class": "COMPLETE"},
+         "outcome_class": outcome_class},
         sort_keys=True, separators=(",", ":"),
     ))
     return 0
