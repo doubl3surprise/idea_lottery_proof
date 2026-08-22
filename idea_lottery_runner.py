@@ -1,12 +1,17 @@
-"""Tolerance-judge carrier runner (v5.16 generic Carrier ABI).
+"""Hidden-labeled classification-accuracy carrier runner (v5.16 generic ABI).
 
-Pack-owned honest oracle: a hidden set of labeled numeric pairs
-``(a, b, should_match)`` lives in THESE immutable bytes and is never shown to the
-candidate. A submitted candidate defines ``judge(a, b) -> bool``; this runner
-scores its balanced accuracy over the hidden labels and reports it alongside the
-``numpy.allclose`` baseline. The candidate is supplied only through the carrier
-``candidate_contract`` and runs inside the network-denied bwrap quarantine, so it
-can never read the labels or fabricate the verdict.
+Pack-owned honest oracle: a hidden, deterministic, construction-labeled set of
+date strings ``(s, is_valid_truth)`` lives in THESE immutable bytes and is never
+shown to the candidate. A submitted candidate defines ``is_valid(s) -> bool``
+(does s denote a real Gregorian calendar date in strict YYYY-MM-DD form). This
+runner scores the candidate's balanced accuracy over the hidden labels and reports
+it alongside a fixed, reasonable-but-imperfect *format-only regex* baseline that
+accepts any ``YYYY-MM-DD``-shaped string (so it wrongly accepts 2021-02-30,
+2021-13-01, non-leap 2021-02-29, ...). ``accuracy_delta = candidate - baseline``;
+a real calendar validator beats the baseline, a regex clone ties it, an
+over/under-strict classifier loses. The candidate is supplied only through the
+carrier ``candidate_contract`` and runs inside the network-denied bwrap
+quarantine, so it can never read the labels or fabricate the verdict.
 
 Standalone: no third-party or idea_lottery imports (runs inside the sandbox).
 Answers the frozen ABI: --idea-lottery-smoke / --idea-lottery-bind-smoke /
@@ -15,8 +20,11 @@ Answers the frozen ABI: --idea-lottery-smoke / --idea-lottery-bind-smoke /
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
+import random
+import re
 import sys
 from pathlib import Path
 
@@ -30,8 +38,12 @@ EXEC_RESULT_V2 = "idea-lottery-carrier-execution-result/v2"
 SMOKE_ARG = "--idea-lottery-smoke"
 BIND_ARG = "--idea-lottery-bind-smoke"
 EXEC_ARG = "--idea-lottery-execute"
-TASK_ID = "tolerance/numeric-equivalence-judge"
+TASK_ID = "accuracy/date-validity-vs-regex-baseline"
 CANDIDATE_MEMBER = "idea_lottery_candidate.bin"
+
+_SEED = 0x0A7E1D
+_N_POSITIVE = 240
+_FORMAT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _digest(value):
@@ -43,80 +55,73 @@ def _digest(value):
 
 
 def _hidden_dataset():
-    """Deterministic, construction-labeled ground truth (never shown to the
-    candidate). SHOULD_MATCH pairs are truly equal (identity / reassociated);
-    SHOULD_DIFFER pairs are genuinely unequal. Several SHOULD_DIFFER pairs are
-    small-magnitude values whose absolute gap is below allclose's default atol
-    yet whose relative gap is large — cases numpy.allclose false-accepts, so a
-    relative-aware judge can beat the baseline."""
-    match = []
-    differ = []
-    # Truly-equal pairs (identity and order-reassociated sums with tiny drift).
-    for scale in (1.0, 1e3, 1e6, 1e-3):
-        a = [scale * v for v in (0.1, 0.2, 0.3)]
-        # reassociated equal value: sum then split back — same mathematical value
-        b = [scale * 0.1, scale * 0.2, scale * 0.3]
-        match.append((a, b, True))
-    match.append(([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], True))
-    # Genuinely unequal, small-magnitude: abs gap < atol(1e-8) but relative huge.
-    differ.append(([1e-10], [2e-10], False))
-    differ.append(([3e-10, 4e-10], [6e-10, 8e-10], False))
-    differ.append(([5e-11], [-5e-11], False))
-    differ.append(([1e-9, 2e-9], [3e-9, 1e-9], False))
-    # Genuinely unequal, ordinary magnitude (both judges should reject).
-    differ.append(([1.0, 2.0], [1.5, 2.0], False))
-    differ.append(([10.0], [11.0], False))
-    return match + differ
+    """Deterministic construction-labeled (date_string, is_valid) cases, never
+    shown to the candidate. Positives are genuine calendar dates; negatives split
+    into format-valid-but-calendar-invalid (which the regex baseline false-accepts)
+    and format-invalid strings (which the baseline correctly rejects)."""
+    rng = random.Random(_SEED)
+    rows = []
+    base = datetime.date(1900, 1, 1)
+    span = (datetime.date(2099, 12, 31) - base).days
+    for _ in range(_N_POSITIVE):
+        d = base + datetime.timedelta(days=rng.randrange(span + 1))
+        rows.append((f"{d.year:04d}-{d.month:02d}-{d.day:02d}", True))
+    # Format-valid but calendar-invalid negatives (regex baseline false-accepts).
+    calendar_invalid = [
+        "2021-02-30", "2021-13-01", "2021-00-10", "2021-04-31", "2021-06-31",
+        "2021-02-29", "1900-02-29", "2100-02-29", "2021-11-31", "2021-01-32",
+        "0000-01-01", "2021-12-00", "2019-02-29", "2021-09-31", "2021-03-32",
+        "2021-07-00", "2021-05-32", "2021-08-32", "2021-10-32", "2021-02-31",
+    ]
+    for s in calendar_invalid:
+        rows.append((s, False))
+    # Format-invalid negatives (regex baseline correctly rejects).
+    format_invalid = [
+        "2021-2-03", "21-02-03", "2021/02/03", "2021-02-3", "abcd-ef-gh",
+        "2021-02-031", "2021-02", "2021-02-03-", "-2021-02-03", "2021 02 03",
+        "20210203", "2021-02-0a", "202a-02-03", "2021--2-03", "2021-02-3 ",
+    ]
+    for s in format_invalid:
+        rows.append((s, False))
+    return rows
 
 
-def _allclose(a, b, atol=1e-8, rtol=1e-5):
-    if len(a) != len(b):
-        return False
-    return all(abs(x - y) <= atol + rtol * abs(y) for x, y in zip(a, b))
+def _baseline_is_valid(s):
+    return bool(_FORMAT_RE.match(s))
 
 
-def _load_candidate_judge():
+def _load_candidate():
     path = Path(__file__).resolve().parent / CANDIDATE_MEMBER
-    source = path.read_text(encoding="utf-8")
-    namespace: dict = {}
-    exec(compile(source, "candidate", "exec"), namespace)  # noqa: S102
-    judge = namespace.get("judge")
-    if not callable(judge):
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError:
         return None
-    return judge
+    namespace: dict = {}
+    try:
+        exec(compile(source, "candidate", "exec"), namespace)  # noqa: S102
+    except Exception:
+        return None
+    fn = namespace.get("is_valid")
+    return fn if callable(fn) else None
 
 
-def _balanced_accuracy(judge, dataset):
-    positives = [row for row in dataset if row[2]]
-    negatives = [row for row in dataset if not row[2]]
+def _balanced_accuracy(predict, dataset):
+    positives = [row for row in dataset if row[1]]
+    negatives = [row for row in dataset if not row[1]]
 
     def rate(rows, want):
         if not rows:
             return 1.0
         correct = 0
-        for a, b, _label in rows:
+        for s, _label in rows:
             try:
-                verdict = bool(judge(list(a), list(b)))
+                verdict = bool(predict(s))
             except Exception:
-                verdict = not want  # a crashing judge is scored as wrong here
+                verdict = not want  # a crashing prediction is scored wrong here
             correct += 1 if verdict == want else 0
         return correct / len(rows)
 
     return 0.5 * (rate(positives, True) + rate(negatives, False))
-
-
-def _false_accept_rate(judge, dataset):
-    negatives = [row for row in dataset if not row[2]]
-    if not negatives:
-        return 0.0
-    accepted = 0
-    for a, b, _label in negatives:
-        try:
-            if bool(judge(list(a), list(b))):
-                accepted += 1
-        except Exception:
-            pass
-    return accepted / len(negatives)
 
 
 def _execute(request_path, result_path):
@@ -127,40 +132,46 @@ def _execute(request_path, result_path):
     ):
         return 4
     dataset = _hidden_dataset()
+    baseline_acc = _balanced_accuracy(_baseline_is_valid, dataset)
+
     if fmt == EXEC_REQUEST_V2:
-        judge = _load_candidate_judge()
-        if judge is None:
-            judge = lambda a, b: False  # no valid candidate: worst-case judge
+        candidate = _load_candidate()
         result_format = EXEC_RESULT_V2
+        if candidate is None:
+            # No valid candidate to measure: not a usable comparison.
+            outcome_class = "INDETERMINATE"
+            candidate_acc = 0.0
+            delta = 0.0
+        else:
+            outcome_class = "COMPLETE"
+            candidate_acc = _balanced_accuracy(candidate, dataset)
+            delta = candidate_acc - baseline_acc
     else:
-        judge = _allclose
+        candidate = _baseline_is_valid  # self/smoke path: candidate == baseline
         result_format = EXEC_RESULT_V1
-    candidate_ba = _balanced_accuracy(judge, dataset)
-    baseline_ba = _balanced_accuracy(_allclose, dataset)
+        outcome_class = "COMPLETE"
+        candidate_acc = _balanced_accuracy(candidate, dataset)
+        delta = candidate_acc - baseline_acc
+
     metrics = {
-        "candidate_balanced_accuracy": candidate_ba,
-        "allclose_balanced_accuracy": baseline_ba,
-        "balanced_accuracy_delta": candidate_ba - baseline_ba,
-        "false_accept_rate": _false_accept_rate(judge, dataset),
+        "candidate_accuracy": float(candidate_acc),
+        "baseline_accuracy": float(baseline_acc),
+        "accuracy_delta": float(delta),
     }
     observations = dict(metrics)
     for expected in request.get("expected_evidence") or []:
         field = expected.get("observable_field")
         if field and field not in observations:
-            observations[field] = metrics["balanced_accuracy_delta"]
+            observations[field] = metrics["accuracy_delta"]
     result = {
         "format": result_format,
         "request_hash": _digest(request),
         "task_id": request["task_id"],
-        "outcome_class": "COMPLETE",
+        "outcome_class": outcome_class,
         "observations": observations,
         "execution_completion": {
             "completed_seed_ids": request["seed_plan"]["seeds"],
             "completed_units": len(request["seed_plan"]["seeds"]),
-            # The framework seal expects the enum token COMPLETE_FROZEN_UNITS
-            # (adaptive_execution_v515.seal_evidence), NOT the free-text stopping
-            # rule. This runner deterministically scores every frozen seed once,
-            # so it always completes the frozen unit set.
             "stop_reason": "COMPLETE_FROZEN_UNITS",
         },
     }
@@ -170,7 +181,7 @@ def _execute(request_path, result_path):
     )
     print(json.dumps(
         {"format": result_format, "task_id": request["task_id"],
-         "outcome_class": "COMPLETE"},
+         "outcome_class": outcome_class},
         sort_keys=True, separators=(",", ":"),
     ))
     return 0
