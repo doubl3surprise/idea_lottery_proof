@@ -1,23 +1,27 @@
-"""Tolerance-judge carrier runner (v5.16 generic Carrier ABI).
+"""Runtime-speedup carrier runner (v5.16 generic Carrier ABI).
 
-Pack-owned honest oracle: a hidden set of labeled numeric pairs
-``(a, b, should_match)`` lives in THESE immutable bytes and is never shown to the
-candidate. A submitted candidate defines ``judge(a, b) -> bool``; this runner
-scores its balanced accuracy over the hidden labels and reports it alongside the
-``numpy.allclose`` baseline. The candidate is supplied only through the carrier
-``candidate_contract`` and runs inside the network-denied bwrap quarantine, so it
-can never read the labels or fabricate the verdict.
+Pack-owned honest oracle: a hidden, deterministic workload of large integer lists
+lives in THESE immutable bytes and is never shown to the candidate. A submitted
+candidate defines ``count_pairs_with_sum(nums, target) -> int``. This runner times
+the candidate (``time.perf_counter``, interleaved paired reps, median) against a
+fixed naive O(n^2) baseline on the identical hidden workload and reports the
+candidate/baseline median-time speedup. Correctness is enforced first: a candidate
+whose counts differ from the baseline on any input is scored INDETERMINATE and
+never credited a speedup. The candidate is supplied only through the carrier
+``candidate_contract`` and runs inside the network-denied bwrap quarantine.
 
-Standalone: no third-party or idea_lottery imports (runs inside the sandbox).
-Answers the frozen ABI: --idea-lottery-smoke / --idea-lottery-bind-smoke /
---idea-lottery-execute.
+Standalone: no third-party or idea_lottery imports. Answers the frozen ABI:
+--idea-lottery-smoke / --idea-lottery-bind-smoke / --idea-lottery-execute.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import random
+import statistics
 import sys
+import time
 from pathlib import Path
 
 SMOKE_FORMAT = "idea-lottery-carrier-smoke/v1"
@@ -30,8 +34,14 @@ EXEC_RESULT_V2 = "idea-lottery-carrier-execution-result/v2"
 SMOKE_ARG = "--idea-lottery-smoke"
 BIND_ARG = "--idea-lottery-bind-smoke"
 EXEC_ARG = "--idea-lottery-execute"
-TASK_ID = "tolerance/numeric-equivalence-judge"
+TASK_ID = "runtime/count-pairs-with-sum-vs-naive"
 CANDIDATE_MEMBER = "idea_lottery_candidate.bin"
+
+_SEED = 0x2D19E
+_N_INPUTS = 4
+_INPUT_SIZE = 1600
+_VALUE_RANGE = 500
+_REPS = 7
 
 
 def _digest(value):
@@ -42,81 +52,56 @@ def _digest(value):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _hidden_dataset():
-    """Deterministic, construction-labeled ground truth (never shown to the
-    candidate). SHOULD_MATCH pairs are truly equal (identity / reassociated);
-    SHOULD_DIFFER pairs are genuinely unequal. Several SHOULD_DIFFER pairs are
-    small-magnitude values whose absolute gap is below allclose's default atol
-    yet whose relative gap is large — cases numpy.allclose false-accepts, so a
-    relative-aware judge can beat the baseline."""
-    match = []
-    differ = []
-    # Truly-equal pairs (identity and order-reassociated sums with tiny drift).
-    for scale in (1.0, 1e3, 1e6, 1e-3):
-        a = [scale * v for v in (0.1, 0.2, 0.3)]
-        # reassociated equal value: sum then split back — same mathematical value
-        b = [scale * 0.1, scale * 0.2, scale * 0.3]
-        match.append((a, b, True))
-    match.append(([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], True))
-    # Genuinely unequal, small-magnitude: abs gap < atol(1e-8) but relative huge.
-    differ.append(([1e-10], [2e-10], False))
-    differ.append(([3e-10, 4e-10], [6e-10, 8e-10], False))
-    differ.append(([5e-11], [-5e-11], False))
-    differ.append(([1e-9, 2e-9], [3e-9, 1e-9], False))
-    # Genuinely unequal, ordinary magnitude (both judges should reject).
-    differ.append(([1.0, 2.0], [1.5, 2.0], False))
-    differ.append(([10.0], [11.0], False))
-    return match + differ
+def _hidden_workload():
+    """Deterministic hidden (nums, target) inputs, built before any timing so the
+    candidate's own work is what gets measured."""
+    rng = random.Random(_SEED)
+    inputs = []
+    for _ in range(_N_INPUTS):
+        nums = [rng.randrange(_VALUE_RANGE) for _ in range(_INPUT_SIZE)]
+        target = rng.randrange(2 * _VALUE_RANGE)
+        inputs.append((nums, target))
+    return inputs
 
 
-def _allclose(a, b, atol=1e-8, rtol=1e-5):
-    if len(a) != len(b):
-        return False
-    return all(abs(x - y) <= atol + rtol * abs(y) for x, y in zip(a, b))
+def _baseline_count(nums, target):
+    n = len(nums)
+    count = 0
+    for i in range(n):
+        ai = nums[i]
+        for j in range(i + 1, n):
+            if ai + nums[j] == target:
+                count += 1
+    return count
 
 
-def _load_candidate_judge():
+def _load_candidate():
     path = Path(__file__).resolve().parent / CANDIDATE_MEMBER
-    source = path.read_text(encoding="utf-8")
-    namespace: dict = {}
-    exec(compile(source, "candidate", "exec"), namespace)  # noqa: S102
-    judge = namespace.get("judge")
-    if not callable(judge):
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError:
         return None
-    return judge
+    namespace: dict = {}
+    try:
+        exec(compile(source, "candidate", "exec"), namespace)  # noqa: S102
+    except Exception:
+        return None
+    fn = namespace.get("count_pairs_with_sum")
+    return fn if callable(fn) else None
 
 
-def _balanced_accuracy(judge, dataset):
-    positives = [row for row in dataset if row[2]]
-    negatives = [row for row in dataset if not row[2]]
-
-    def rate(rows, want):
-        if not rows:
-            return 1.0
-        correct = 0
-        for a, b, _label in rows:
-            try:
-                verdict = bool(judge(list(a), list(b)))
-            except Exception:
-                verdict = not want  # a crashing judge is scored as wrong here
-            correct += 1 if verdict == want else 0
-        return correct / len(rows)
-
-    return 0.5 * (rate(positives, True) + rate(negatives, False))
+def _time_over_inputs(fn, inputs):
+    start = time.perf_counter()
+    for nums, target in inputs:
+        fn(list(nums), target)
+    return time.perf_counter() - start
 
 
-def _false_accept_rate(judge, dataset):
-    negatives = [row for row in dataset if not row[2]]
-    if not negatives:
-        return 0.0
-    accepted = 0
-    for a, b, _label in negatives:
-        try:
-            if bool(judge(list(a), list(b))):
-                accepted += 1
-        except Exception:
-            pass
-    return accepted / len(negatives)
+def _median_times(fn, inputs, reps):
+    samples = []
+    for _ in range(reps):
+        samples.append(_time_over_inputs(fn, inputs))
+    return statistics.median(samples)
 
 
 def _execute(request_path, result_path):
@@ -126,41 +111,63 @@ def _execute(request_path, result_path):
         EXEC_REQUEST_V1, EXEC_REQUEST_V2
     ):
         return 4
-    dataset = _hidden_dataset()
+    inputs = _hidden_workload()
+    truth = [_baseline_count(nums, target) for nums, target in inputs]
+
     if fmt == EXEC_REQUEST_V2:
-        judge = _load_candidate_judge()
-        if judge is None:
-            judge = lambda a, b: False  # no valid candidate: worst-case judge
+        candidate = _load_candidate()
         result_format = EXEC_RESULT_V2
     else:
-        judge = _allclose
+        candidate = _baseline_count  # self/smoke path
         result_format = EXEC_RESULT_V1
-    candidate_ba = _balanced_accuracy(judge, dataset)
-    baseline_ba = _balanced_accuracy(_allclose, dataset)
+
+    correct = candidate is not None
+    if candidate is not None:
+        try:
+            for (nums, target), want in zip(inputs, truth):
+                if candidate(list(nums), target) != want:
+                    correct = False
+                    break
+        except Exception:
+            correct = False
+
+    if correct:
+        # Interleaved paired reps: alternate baseline / candidate to share cache and
+        # scheduler conditions, then compare medians.
+        baseline_samples = []
+        candidate_samples = []
+        for _ in range(_REPS):
+            baseline_samples.append(_time_over_inputs(_baseline_count, inputs))
+            candidate_samples.append(_time_over_inputs(candidate, inputs))
+        baseline_med = statistics.median(baseline_samples)
+        candidate_med = statistics.median(candidate_samples)
+        outcome_class = "COMPLETE"
+        speedup = (baseline_med / candidate_med) if candidate_med > 0 else 0.0
+    else:
+        outcome_class = "INDETERMINATE"
+        baseline_med = 0.0
+        candidate_med = 0.0
+        speedup = 0.0
+
     metrics = {
-        "candidate_balanced_accuracy": candidate_ba,
-        "allclose_balanced_accuracy": baseline_ba,
-        "balanced_accuracy_delta": candidate_ba - baseline_ba,
-        "false_accept_rate": _false_accept_rate(judge, dataset),
+        "candidate_median_seconds": float(candidate_med),
+        "baseline_median_seconds": float(baseline_med),
+        "speedup_median": float(speedup),
     }
     observations = dict(metrics)
     for expected in request.get("expected_evidence") or []:
         field = expected.get("observable_field")
         if field and field not in observations:
-            observations[field] = metrics["balanced_accuracy_delta"]
+            observations[field] = metrics["speedup_median"]
     result = {
         "format": result_format,
         "request_hash": _digest(request),
         "task_id": request["task_id"],
-        "outcome_class": "COMPLETE",
+        "outcome_class": outcome_class,
         "observations": observations,
         "execution_completion": {
             "completed_seed_ids": request["seed_plan"]["seeds"],
             "completed_units": len(request["seed_plan"]["seeds"]),
-            # The framework seal expects the enum token COMPLETE_FROZEN_UNITS
-            # (adaptive_execution_v515.seal_evidence), NOT the free-text stopping
-            # rule. This runner deterministically scores every frozen seed once,
-            # so it always completes the frozen unit set.
             "stop_reason": "COMPLETE_FROZEN_UNITS",
         },
     }
@@ -170,7 +177,7 @@ def _execute(request_path, result_path):
     )
     print(json.dumps(
         {"format": result_format, "task_id": request["task_id"],
-         "outcome_class": "COMPLETE"},
+         "outcome_class": outcome_class},
         sort_keys=True, separators=(",", ":"),
     ))
     return 0
