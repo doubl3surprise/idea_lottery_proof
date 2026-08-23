@@ -1,16 +1,16 @@
-"""Tolerance-judge carrier runner (v5.16 generic Carrier ABI).
+"""Coding-agent benchmark carrier runner (v5.16 generic Carrier ABI) — MULTI-TASK.
 
-Pack-owned honest oracle: a hidden set of labeled numeric pairs
-``(a, b, should_match)`` lives in THESE immutable bytes and is never shown to the
-candidate. A submitted candidate defines ``judge(a, b) -> bool``; this runner
-scores its balanced accuracy over the hidden labels and reports it alongside the
-``numpy.allclose`` baseline. The candidate is supplied only through the carrier
-``candidate_contract`` and runs inside the network-denied bwrap quarantine, so it
-can never read the labels or fabricate the verdict.
+HumanEval/MBPP-style suite. Each task submits a solution scored on the fraction of
+HIDDEN labeled test cases it passes (candidate_pass_rate) versus a naive baseline
+(baseline_pass_rate); the reported metric is
+``pass_rate_delta = candidate_pass_rate - baseline_pass_rate``. Hidden tests are the
+pack-owned oracle (the candidate cannot read them).
 
-Standalone: no third-party or idea_lottery imports (runs inside the sandbox).
-Answers the frozen ABI: --idea-lottery-smoke / --idea-lottery-bind-smoke /
---idea-lottery-execute.
+Tasks:
+  coding-benchmark/valid-bracket-sequence  -> solve(s) -> bool   (baseline: depth-only)
+  coding-benchmark/roman-to-integer        -> roman_to_int(s)->int (baseline: naive sum)
+
+Standalone: no third-party imports. Answers the frozen ABI.
 """
 
 from __future__ import annotations
@@ -30,181 +30,186 @@ EXEC_RESULT_V2 = "idea-lottery-carrier-execution-result/v2"
 SMOKE_ARG = "--idea-lottery-smoke"
 BIND_ARG = "--idea-lottery-bind-smoke"
 EXEC_ARG = "--idea-lottery-execute"
-TASK_ID = "tolerance/numeric-equivalence-judge"
+TASK_BRACKET = "coding-benchmark/valid-bracket-sequence"
+TASK_ROMAN = "coding-benchmark/roman-to-integer"
+TASK_IDS = (TASK_BRACKET, TASK_ROMAN)
 CANDIDATE_MEMBER = "idea_lottery_candidate.bin"
+
+# --- pack-owned hidden oracles (labels computed by the pack) -----------------
+_BRACKET_CASES = (
+    ("", True), ("()", True), ("[]", True), ("{}", True), ("()[]{}", True),
+    ("([{}])", True), ("(([]))", True), ("{[()]}", True), ("((()))", True),
+    ("([]{})", True), ("[({})]", True),
+    ("(", False), (")", False), ("([)]", False), ("(]", False), ("{[}]", False),
+    (")(", False), ("(()", False), ("())", False), ("([]", False),
+    ("{[()]", False), ("][", False),
+)
+
+_ROMAN_CASES = (
+    ("I", 1), ("III", 3), ("IV", 4), ("V", 5), ("IX", 9), ("XII", 12),
+    ("XIV", 14), ("XL", 40), ("XLII", 42), ("L", 50), ("XC", 90), ("XCIX", 99),
+    ("C", 100), ("CD", 400), ("D", 500), ("CM", 900), ("M", 1000),
+    ("LVIII", 58), ("MCMXCIV", 1994), ("MMXXIII", 2023), ("DCCC", 800), ("CCXLVI", 246),
+)
+_ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
 
 
 def _digest(value):
-    raw = json.dumps(
-        value, ensure_ascii=False, allow_nan=False, sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    raw = json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                     separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
-def _hidden_dataset():
-    """Deterministic, construction-labeled ground truth (never shown to the
-    candidate). SHOULD_MATCH pairs are truly equal (identity / reassociated);
-    SHOULD_DIFFER pairs are genuinely unequal. Several SHOULD_DIFFER pairs are
-    small-magnitude values whose absolute gap is below allclose's default atol
-    yet whose relative gap is large — cases numpy.allclose false-accepts, so a
-    relative-aware judge can beat the baseline."""
-    match = []
-    differ = []
-    # Truly-equal pairs (identity and order-reassociated sums with tiny drift).
-    for scale in (1.0, 1e3, 1e6, 1e-3):
-        a = [scale * v for v in (0.1, 0.2, 0.3)]
-        # reassociated equal value: sum then split back — same mathematical value
-        b = [scale * 0.1, scale * 0.2, scale * 0.3]
-        match.append((a, b, True))
-    match.append(([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], True))
-    # Genuinely unequal, small-magnitude: abs gap < atol(1e-8) but relative huge.
-    differ.append(([1e-10], [2e-10], False))
-    differ.append(([3e-10, 4e-10], [6e-10, 8e-10], False))
-    differ.append(([5e-11], [-5e-11], False))
-    differ.append(([1e-9, 2e-9], [3e-9, 1e-9], False))
-    # Genuinely unequal, ordinary magnitude (both judges should reject).
-    differ.append(([1.0, 2.0], [1.5, 2.0], False))
-    differ.append(([10.0], [11.0], False))
-    return match + differ
-
-
-def _allclose(a, b, atol=1e-8, rtol=1e-5):
-    if len(a) != len(b):
-        return False
-    return all(abs(x - y) <= atol + rtol * abs(y) for x, y in zip(a, b))
-
-
-def _load_candidate_judge():
+def _load_candidate(func_name):
     path = Path(__file__).resolve().parent / CANDIDATE_MEMBER
-    source = path.read_text(encoding="utf-8")
-    namespace: dict = {}
-    exec(compile(source, "candidate", "exec"), namespace)  # noqa: S102
-    judge = namespace.get("judge")
-    if not callable(judge):
+    try:
+        source = path.read_text(encoding="utf-8")
+    except OSError:
         return None
-    return judge
+    ns: dict = {}
+    try:
+        exec(compile(source, "candidate", "exec"), ns)  # noqa: S102
+    except Exception:
+        return None
+    fn = ns.get(func_name)
+    return fn if callable(fn) else None
 
 
-def _balanced_accuracy(judge, dataset):
-    positives = [row for row in dataset if row[2]]
-    negatives = [row for row in dataset if not row[2]]
-
-    def rate(rows, want):
-        if not rows:
-            return 1.0
-        correct = 0
-        for a, b, _label in rows:
-            try:
-                verdict = bool(judge(list(a), list(b)))
-            except Exception:
-                verdict = not want  # a crashing judge is scored as wrong here
-            correct += 1 if verdict == want else 0
-        return correct / len(rows)
-
-    return 0.5 * (rate(positives, True) + rate(negatives, False))
+# --- reference (self/smoke) + naive baselines --------------------------------
+def _bracket_reference(s):
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack = []
+    for c in s:
+        if c in "([{":
+            stack.append(c)
+        elif c in pairs:
+            if not stack or stack.pop() != pairs[c]:
+                return False
+        else:
+            return False
+    return not stack
 
 
-def _false_accept_rate(judge, dataset):
-    negatives = [row for row in dataset if not row[2]]
-    if not negatives:
-        return 0.0
-    accepted = 0
-    for a, b, _label in negatives:
+def _bracket_baseline(s):
+    depth = 0
+    for c in s:
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _roman_reference(s):
+    total = 0
+    for i, ch in enumerate(s):
+        v = _ROMAN_VALUES.get(ch, 0)
+        if i + 1 < len(s) and v < _ROMAN_VALUES.get(s[i + 1], 0):
+            total -= v
+        else:
+            total += v
+    return total
+
+
+def _roman_baseline(s):
+    return sum(_ROMAN_VALUES.get(ch, 0) for ch in s)
+
+
+_TASKS = {
+    TASK_BRACKET: {"func": "solve", "cases": _BRACKET_CASES,
+                   "ref": _bracket_reference, "baseline": _bracket_baseline,
+                   "want_bool": True},
+    TASK_ROMAN: {"func": "roman_to_int", "cases": _ROMAN_CASES,
+                 "ref": _roman_reference, "baseline": _roman_baseline,
+                 "want_bool": False},
+}
+
+
+def _pass_rate(fn, cases, want_bool):
+    passed = 0
+    for text, expected in cases:
         try:
-            if bool(judge(list(a), list(b))):
-                accepted += 1
+            got = fn(text)
         except Exception:
-            pass
-    return accepted / len(negatives)
+            continue
+        if want_bool:
+            if isinstance(got, bool) and got == expected:
+                passed += 1
+        else:
+            if isinstance(got, int) and not isinstance(got, bool) and got == expected:
+                passed += 1
+    return passed / len(cases)
 
 
 def _execute(request_path, result_path):
     request = json.loads(Path(request_path).read_text(encoding="utf-8"))
     fmt = request.get("format")
-    if request.get("task_id") != TASK_ID or fmt not in (
-        EXEC_REQUEST_V1, EXEC_REQUEST_V2
-    ):
+    task_id = request.get("task_id")
+    if task_id not in _TASKS or fmt not in (EXEC_REQUEST_V1, EXEC_REQUEST_V2):
         return 4
-    dataset = _hidden_dataset()
+    spec = _TASKS[task_id]
+
     if fmt == EXEC_REQUEST_V2:
-        judge = _load_candidate_judge()
-        if judge is None:
-            judge = lambda a, b: False  # no valid candidate: worst-case judge
+        fn = _load_candidate(spec["func"])
         result_format = EXEC_RESULT_V2
     else:
-        judge = _allclose
+        fn = spec["ref"]  # self/smoke path: the correct solution
         result_format = EXEC_RESULT_V1
-    candidate_ba = _balanced_accuracy(judge, dataset)
-    baseline_ba = _balanced_accuracy(_allclose, dataset)
+
+    baseline_rate = _pass_rate(spec["baseline"], spec["cases"], spec["want_bool"])
+    if fn is None:
+        outcome_class = "INDETERMINATE"
+        candidate_rate = 0.0
+        delta = 0.0
+    else:
+        candidate_rate = _pass_rate(fn, spec["cases"], spec["want_bool"])
+        delta = candidate_rate - baseline_rate
+        outcome_class = "COMPLETE"
+
     metrics = {
-        "candidate_balanced_accuracy": candidate_ba,
-        "allclose_balanced_accuracy": baseline_ba,
-        "balanced_accuracy_delta": candidate_ba - baseline_ba,
-        "false_accept_rate": _false_accept_rate(judge, dataset),
+        "pass_rate_delta": float(delta),
+        "candidate_pass_rate": float(candidate_rate),
+        "baseline_pass_rate": float(baseline_rate),
     }
     observations = dict(metrics)
     for expected in request.get("expected_evidence") or []:
         field = expected.get("observable_field")
         if field and field not in observations:
-            observations[field] = metrics["balanced_accuracy_delta"]
+            observations[field] = metrics["pass_rate_delta"]
     result = {
         "format": result_format,
         "request_hash": _digest(request),
-        "task_id": request["task_id"],
-        "outcome_class": "COMPLETE",
+        "task_id": task_id,
+        "outcome_class": outcome_class,
         "observations": observations,
         "execution_completion": {
             "completed_seed_ids": request["seed_plan"]["seeds"],
             "completed_units": len(request["seed_plan"]["seeds"]),
-            # The framework seal expects the enum token COMPLETE_FROZEN_UNITS
-            # (adaptive_execution_v515.seal_evidence), NOT the free-text stopping
-            # rule. This runner deterministically scores every frozen seed once,
-            # so it always completes the frozen unit set.
             "stop_reason": "COMPLETE_FROZEN_UNITS",
         },
     }
-    Path(result_path).write_text(
-        json.dumps(result, sort_keys=True, separators=(",", ":")),
-        encoding="utf-8",
-    )
-    print(json.dumps(
-        {"format": result_format, "task_id": request["task_id"],
-         "outcome_class": "COMPLETE"},
-        sort_keys=True, separators=(",", ":"),
-    ))
+    Path(result_path).write_text(json.dumps(result, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    print(json.dumps({"format": result_format, "task_id": task_id, "outcome_class": outcome_class},
+                     sort_keys=True, separators=(",", ":")))
     return 0
 
 
 def main():
     argv = sys.argv[1:]
     if argv == [SMOKE_ARG]:
-        print(json.dumps(
-            {
-                "format": SMOKE_FORMAT,
-                "task_ids": [TASK_ID],
-                "interfaces": ["result", "task"],
-                "minimal_fixture_passed": True,
-            },
-            sort_keys=True, separators=(",", ":"),
-        ))
+        print(json.dumps({"format": SMOKE_FORMAT, "task_ids": list(TASK_IDS),
+                          "interfaces": ["result", "task"], "minimal_fixture_passed": True},
+                         sort_keys=True, separators=(",", ":")))
         return 0
     if len(argv) == 2 and argv[0] == BIND_ARG:
         request = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
-        if (
-            request.get("format") != BIND_REQUEST_FORMAT
-            or request.get("task_id") != TASK_ID
-        ):
+        if request.get("format") != BIND_REQUEST_FORMAT or request.get("task_id") not in TASK_IDS:
             return 3
-        print(json.dumps(
-            {
-                "format": BIND_RESPONSE_FORMAT,
-                "request_hash": _digest(request),
-                "task_id": request["task_id"],
-                "accepted": True,
-            },
-            sort_keys=True, separators=(",", ":"),
-        ))
+        print(json.dumps({"format": BIND_RESPONSE_FORMAT, "request_hash": _digest(request),
+                          "task_id": request["task_id"], "accepted": True},
+                         sort_keys=True, separators=(",", ":")))
         return 0
     if len(argv) == 3 and argv[0] == EXEC_ARG:
         return _execute(argv[1], argv[2])
